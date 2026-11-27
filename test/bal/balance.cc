@@ -209,4 +209,62 @@ TEST(BalTest, ConeRecStopsAtSharedAnd) {
     Abc_NtkDelete( pNtk );
 }
 
+/*!
+  \brief Step 3 of balancing: the return value 1, a literal reached twice
+  (Abc_NodeBalanceCone_rec).
+
+  The walk remembers every literal it collected through fMarkB. Meeting a
+  marked node again means the same literal was reached twice. That happens
+  because x & x = x: (a & b) & (a & c) is the 3-input AND a & b & c. The
+  literal is not pushed a second time, and 1 travels up the recursion
+  (abcBalance.c:377 returns RetValue1 || RetValue2). The walk is not cut
+  short: c, which comes after the second a, is still collected.
+
+  n2 = (a & b) & (a & c)    the repeat is found in the second branch
+  n3 = n2 & (d & e)         the same repeat, now in the first branch
+*/
+TEST(BalTest, ConeRecReportsRepeatedLiteral) {
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Aig_t * pMan = (Abc_Aig_t *)pNtk->pManFunc;
+    Abc_Obj_t * a  = Abc_NtkCreatePi( pNtk );   // Id 1
+    Abc_Obj_t * b  = Abc_NtkCreatePi( pNtk );   // Id 2
+    Abc_Obj_t * c  = Abc_NtkCreatePi( pNtk );   // Id 3
+    Abc_Obj_t * d  = Abc_NtkCreatePi( pNtk );   // Id 4
+    Abc_Obj_t * e  = Abc_NtkCreatePi( pNtk );   // Id 5
+    Abc_Obj_t * n1 = Abc_AigAnd( pMan, a, b );   // Id 6, level 1
+    Abc_Obj_t * m  = Abc_AigAnd( pMan, a, c );   // Id 7, level 1
+    Abc_Obj_t * n2 = Abc_AigAnd( pMan, n1, m );  // Id 8, level 2:  (a & b) & (a & c)
+    Abc_Obj_t * m2 = Abc_AigAnd( pMan, d, e );   // Id 9, level 1
+    Abc_Obj_t * n3 = Abc_AigAnd( pMan, n2, m2 ); // Id 10, level 3: n2 & (d & e)
+
+    Vec_Ptr_t * vSuper = Vec_PtrAlloc( 8 );
+
+    // the repeat is found in the second branch of n2
+    int RetValue = Abc_NodeBalanceCone_rec( n2, vSuper, 1, 0, 0 );
+    EXPECT_EQ( RetValue, 1 );
+    // a is kept once; c is still collected after the repeat was found
+    EXPECT_EQ( Vec_PtrSize( vSuper ), 3 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 0 ), (const void *)a );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 1 ), (const void *)b );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 2 ), (const void *)c );
+    EXPECT_EQ( (int)a->fMarkB, 1 );
+    EXPECT_EQ( (int)b->fMarkB, 1 );
+    EXPECT_EQ( (int)c->fMarkB, 1 );
+    // n1 and m were crossed, not collected
+    EXPECT_EQ( (int)n1->fMarkB, 0 );
+    EXPECT_EQ( (int)m->fMarkB, 0 );
+    BalTest_UnmarkAndClear( vSuper );
+
+    // the same repeat, now in the first branch of n3; the second branch is clean
+    RetValue = Abc_NodeBalanceCone_rec( n3, vSuper, 1, 0, 0 );
+    EXPECT_EQ( RetValue, 1 );
+    EXPECT_EQ( Vec_PtrSize( vSuper ), 5 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 3 ), (const void *)d );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 4 ), (const void *)e );
+    BalTest_UnmarkAndClear( vSuper );
+
+    Vec_PtrFree( vSuper );
+    Abc_NtkDelete( pNtk );
+}
+
 ABC_NAMESPACE_IMPL_END
