@@ -267,4 +267,63 @@ TEST(BalTest, ConeRecReportsRepeatedLiteral) {
     Abc_NtkDelete( pNtk );
 }
 
+/*!
+  \brief Step 4 of balancing: the return value -1, a literal and its
+  complement (Abc_NodeBalanceCone_rec).
+
+  Meeting a marked node in the other polarity means the gate ANDs a signal
+  with its own negation. Since b & !b = 0, the whole gate is constant 0 and
+  the walk returns -1. That verdict also wins over a repeated literal
+  (abcBalance.c:374 tests for -1 before the result of step 3 is combined).
+  The literal met first is the one kept in the list.
+
+  The contradiction cannot be written directly: structural hashing turns
+  a & !a into constant 0 on the spot (abcAig.c:413). So each polarity has to
+  arrive through its own gate.
+
+  n2 = (a & b) & (a & !b)    b is met first, then !b
+  nb = (c & !d) & (c & d)    !d is met first, then d
+*/
+TEST(BalTest, ConeRecReportsContradiction) {
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Aig_t * pMan = (Abc_Aig_t *)pNtk->pManFunc;
+    Abc_Obj_t * a  = Abc_NtkCreatePi( pNtk );   // Id 1
+    Abc_Obj_t * b  = Abc_NtkCreatePi( pNtk );   // Id 2
+    Abc_Obj_t * c  = Abc_NtkCreatePi( pNtk );   // Id 3
+    Abc_Obj_t * d  = Abc_NtkCreatePi( pNtk );   // Id 4
+    Abc_Obj_t * p  = Abc_AigAnd( pMan, c, Abc_ObjNot(d) );  // Id 5, level 1
+    Abc_Obj_t * n1 = Abc_AigAnd( pMan, a, b );              // Id 6, level 1
+    Abc_Obj_t * m  = Abc_AigAnd( pMan, a, Abc_ObjNot(b) );  // Id 7, level 1
+    Abc_Obj_t * q  = Abc_AigAnd( pMan, c, d );              // Id 8, level 1
+    Abc_Obj_t * n2 = Abc_AigAnd( pMan, n1, m );             // Id 9, level 2
+    Abc_Obj_t * nb = Abc_AigAnd( pMan, p, q );              // Id 10, level 2
+
+    // a direct contradiction does not survive structural hashing
+    EXPECT_EQ( (const void *)Abc_AigAnd( pMan, a, Abc_ObjNot(a) ),
+               (const void *)Abc_ObjNot( Abc_AigConst1( pNtk ) ) );
+
+    Vec_Ptr_t * vSuper = Vec_PtrAlloc( 8 );
+
+    // b is met first, then !b
+    int RetValue = Abc_NodeBalanceCone_rec( n2, vSuper, 1, 0, 0 );
+    EXPECT_EQ( RetValue, -1 );
+    EXPECT_EQ( Vec_PtrSize( vSuper ), 2 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 0 ), (const void *)a );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 1 ), (const void *)b );
+    // b was met again as !b; the mark sits on b itself
+    EXPECT_EQ( (int)b->fMarkB, 1 );
+    BalTest_UnmarkAndClear( vSuper );
+
+    // !d is met first, then d: the same verdict, the first polarity is kept
+    RetValue = Abc_NodeBalanceCone_rec( nb, vSuper, 1, 0, 0 );
+    EXPECT_EQ( RetValue, -1 );
+    EXPECT_EQ( Vec_PtrSize( vSuper ), 2 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 0 ), (const void *)c );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vSuper, 1 ), (const void *)Abc_ObjNot(d) );
+    BalTest_UnmarkAndClear( vSuper );
+
+    Vec_PtrFree( vSuper );
+    Abc_NtkDelete( pNtk );
+}
+
 ABC_NAMESPACE_IMPL_END
