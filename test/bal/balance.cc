@@ -326,4 +326,130 @@ TEST(BalTest, ConeRecReportsContradiction) {
     Abc_NtkDelete( pNtk );
 }
 
+/*!
+  \brief Step 5 of balancing: the wrapper hands each recursion depth its own
+  scratch list (Abc_NodeBalanceCone).
+
+  Abc_NodeBalance_rec works through its list one input at a time and calls
+  itself for each input (abcBalance.c:263). Those calls collect lists of
+  their own, so every recursion depth needs a list of its own; with a single
+  list, a nested walk would wipe the list the caller is still reading. The
+  lists live in vStorage, one per depth, chosen by the Level argument.
+
+  The wrapper returns the storage's own list, not a copy. The list is
+  emptied at the start of every call, so it holds one walk's result and
+  stays valid only until the next call at the same depth. A depth beyond
+  the storage makes the storage grow.
+*/
+TEST(BalTest, ConeUsesOneScratchListPerDepth) {
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Aig_t * pMan = (Abc_Aig_t *)pNtk->pManFunc;
+    Abc_Obj_t * a  = Abc_NtkCreatePi( pNtk );   // Id 1
+    Abc_Obj_t * b  = Abc_NtkCreatePi( pNtk );   // Id 2
+    Abc_Obj_t * c  = Abc_NtkCreatePi( pNtk );   // Id 3
+    Abc_Obj_t * d  = Abc_NtkCreatePi( pNtk );   // Id 4
+    Abc_Obj_t * n1 = Abc_AigAnd( pMan, a, b );   // Id 5, level 1
+    Abc_Obj_t * n2 = Abc_AigAnd( pMan, n1, c );  // Id 6, level 2
+    Abc_Obj_t * n3 = Abc_AigAnd( pMan, n2, d );  // Id 7, level 3
+
+    // the balancer starts with ten scratch lists (abcBalance.c:114)
+    Vec_Vec_t * vStorage = Vec_VecStart( 10 );
+
+    // depth 0: the result is the storage's own list for that depth
+    Vec_Ptr_t * vNodes = Abc_NodeBalanceCone( n3, vStorage, 0, 0, 0 );
+    EXPECT_EQ( (const void *)vNodes, (const void *)Vec_VecEntry( vStorage, 0 ) );
+    EXPECT_EQ( Vec_PtrSize( vNodes ), 4 );
+    EXPECT_EQ( Vec_VecSize( vStorage ), 10 );
+
+    // the list is emptied before every walk: a smaller gate replaces the content
+    Vec_Ptr_t * vAgain = Abc_NodeBalanceCone( n1, vStorage, 0, 0, 0 );
+    EXPECT_EQ( (const void *)vAgain, (const void *)vNodes );
+    EXPECT_EQ( Vec_PtrSize( vNodes ), 2 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vNodes, 0 ), (const void *)a );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vNodes, 1 ), (const void *)b );
+
+    // another depth has a list of its own; the first one is left alone
+    Vec_Ptr_t * vDeep = Abc_NodeBalanceCone( n2, vStorage, 2, 0, 0 );
+    EXPECT_NE( (const void *)vDeep, (const void *)vNodes );
+    EXPECT_EQ( (const void *)vDeep, (const void *)Vec_VecEntry( vStorage, 2 ) );
+    EXPECT_EQ( Vec_PtrSize( vDeep ), 3 );
+    EXPECT_EQ( Vec_PtrSize( vNodes ), 2 );
+
+    // a depth beyond the storage makes it grow to hold that depth
+    Vec_Ptr_t * vFar = Abc_NodeBalanceCone( n3, vStorage, 12, 0, 0 );
+    EXPECT_EQ( Vec_VecSize( vStorage ), 13 );
+    EXPECT_EQ( (const void *)vFar, (const void *)Vec_VecEntry( vStorage, 12 ) );
+    EXPECT_EQ( Vec_PtrSize( vFar ), 4 );
+    EXPECT_EQ( Vec_PtrSize( Vec_VecEntry( vStorage, 10 ) ), 0 );
+    EXPECT_EQ( Vec_PtrSize( Vec_VecEntry( vStorage, 11 ) ), 0 );
+
+    Vec_VecFree( vStorage );
+    Abc_NtkDelete( pNtk );
+}
+
+/*!
+  \brief Step 5 of balancing, continued: what the wrapper does around the
+  walk (Abc_NodeBalanceCone).
+
+  The raw walk leaves two things for its caller: the marks it set and its
+  return value. The wrapper clears the marks, and passes on only the -1.
+  A contradiction comes back as an empty list, which the balancer later
+  turns into constant 0. The 1 of a repeated literal is not passed on: the
+  list already holds the literal once, which is all the balancer needs.
+  The two duplication flags are forwarded to the walk unchanged.
+
+  n2 = (a & b) & (a & c)     a repeated literal
+  n3 = (c & d) & (c & !d)    a contradiction
+  r  = (a & c) & d           created late; from then on a & c is shared
+*/
+TEST(BalTest, ConeCleansUpAndEmptiesOnContradiction) {
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Aig_t * pMan = (Abc_Aig_t *)pNtk->pManFunc;
+    Abc_Obj_t * a  = Abc_NtkCreatePi( pNtk );   // Id 1
+    Abc_Obj_t * b  = Abc_NtkCreatePi( pNtk );   // Id 2
+    Abc_Obj_t * c  = Abc_NtkCreatePi( pNtk );   // Id 3
+    Abc_Obj_t * d  = Abc_NtkCreatePi( pNtk );   // Id 4
+    Abc_Obj_t * n1 = Abc_AigAnd( pMan, a, b );              // Id 5, level 1
+    Abc_Obj_t * m  = Abc_AigAnd( pMan, a, c );              // Id 6, level 1
+    Abc_Obj_t * n2 = Abc_AigAnd( pMan, n1, m );             // Id 7, level 2
+    Abc_Obj_t * p1 = Abc_AigAnd( pMan, c, d );              // Id 8, level 1
+    Abc_Obj_t * p2 = Abc_AigAnd( pMan, c, Abc_ObjNot(d) );  // Id 9, level 1
+    Abc_Obj_t * n3 = Abc_AigAnd( pMan, p1, p2 );            // Id 10, level 2
+
+    Vec_Vec_t * vStorage = Vec_VecStart( 10 );
+
+    // a repeated literal: the list is passed on as it is, and no mark is left
+    Vec_Ptr_t * vNodes = Abc_NodeBalanceCone( n2, vStorage, 0, 0, 0 );
+    EXPECT_EQ( Vec_PtrSize( vNodes ), 3 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vNodes, 0 ), (const void *)a );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vNodes, 2 ), (const void *)c );
+    EXPECT_EQ( (int)a->fMarkB, 0 );
+    EXPECT_EQ( (int)b->fMarkB, 0 );
+    EXPECT_EQ( (int)c->fMarkB, 0 );
+
+    // a contradiction: an empty list, and again no mark is left
+    vNodes = Abc_NodeBalanceCone( n3, vStorage, 0, 0, 0 );
+    EXPECT_EQ( Vec_PtrSize( vNodes ), 0 );
+    EXPECT_EQ( (int)c->fMarkB, 0 );
+    EXPECT_EQ( (int)d->fMarkB, 0 );
+
+    // from here on a & c is shared by n2 and r
+    Abc_Obj_t * r = Abc_AigAnd( pMan, m, d );               // Id 11, level 2
+    ASSERT_EQ( Abc_ObjFanoutNum(m), 2 );
+    EXPECT_EQ( (const void *)Abc_ObjFanout(m, 1), (const void *)r );
+
+    // default flags: the shared gate a & c is an input of its own
+    vNodes = Abc_NodeBalanceCone( n2, vStorage, 0, 0, 0 );
+    EXPECT_EQ( Vec_PtrSize( vNodes ), 3 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vNodes, 2 ), (const void *)m );
+
+    // fDuplicate reaches the walk: the shared gate is opened
+    vNodes = Abc_NodeBalanceCone( n2, vStorage, 0, 1, 0 );
+    EXPECT_EQ( Vec_PtrSize( vNodes ), 3 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vNodes, 2 ), (const void *)c );
+
+    Vec_VecFree( vStorage );
+    Abc_NtkDelete( pNtk );
+}
+
 ABC_NAMESPACE_IMPL_END
