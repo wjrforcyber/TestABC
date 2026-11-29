@@ -452,4 +452,310 @@ TEST(BalTest, ConeCleansUpAndEmptiesOnContradiction) {
     Abc_NtkDelete( pNtk );
 }
 
+/*!
+  \brief Step 6 of balancing: the core, Abc_NodeBalance_rec, rebuilds a
+  chained AND gate as a balanced tree.
+
+  This is the function that does the balancing. For the gate it is given:
+  (1) if the gate was rebuilt already, it returns the remembered result
+      (abcBalance.c:249);
+  (2) it collects the inputs of the gate (abcBalance.c:254);
+  (3) it rebuilds every input that is a gate of its own, by calling itself,
+      and puts the inversion bit back (abcBalance.c:261-265);
+  (4) it sorts the inputs by arrival level, latest first (abcBalance.c:269);
+  (5) it repeatedly takes the two earliest inputs, ANDs them, and puts the
+      result back in level order, until one node is left (abcBalance.c:272-282);
+  (6) it remembers the result in pCopy and releases the scratch list
+      (abcBalance.c:284-287).
+
+  The balancer always builds into a fresh network with the same inputs and
+  outputs, which Abc_NtkStartFrom creates. The inputs have their pCopy there
+  from the start, which is what stops the recursion.
+
+  d & (c & (a & b)), a chain of 3 gates at level 3, becomes (a & b) & (c & d),
+  a tree of 3 gates at level 2. The pairing is fixed by the sort, which puts
+  the largest object Id first among equal levels: d, c, b, a. So a and b are
+  the two earliest when the first pair is taken, and c and d for the second.
+*/
+TEST(BalTest, BalanceRecRebuildsChainAsTree) {
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Aig_t * pMan = (Abc_Aig_t *)pNtk->pManFunc;
+    Abc_Obj_t * a  = Abc_NtkCreatePi( pNtk );   // Id 1
+    Abc_Obj_t * b  = Abc_NtkCreatePi( pNtk );   // Id 2
+    Abc_Obj_t * c  = Abc_NtkCreatePi( pNtk );   // Id 3
+    Abc_Obj_t * d  = Abc_NtkCreatePi( pNtk );   // Id 4
+    Abc_Obj_t * n1 = Abc_AigAnd( pMan, a, b );   // Id 5, level 1
+    Abc_Obj_t * n2 = Abc_AigAnd( pMan, n1, c );  // Id 6, level 2
+    Abc_Obj_t * n3 = Abc_AigAnd( pMan, n2, d );  // Id 7, level 3
+
+    // the fresh network the balancer builds into (abcBalance.c:65)
+    Abc_Ntk_t * pNtkNew = Abc_NtkStartFrom( pNtk, ABC_NTK_STRASH, ABC_FUNC_AIG );
+    Vec_Vec_t * vStorage = Vec_VecStart( 10 );
+
+    // fUpdateLevel = 1 is the default of the balance command
+    Abc_Obj_t * pRoot = Abc_NodeBalance_rec( pNtkNew, n3, vStorage, 0, 0, 0, 1 );
+    ASSERT_NE( pRoot, nullptr );
+
+    // the result is a plain node of the new network, remembered as the copy of n3
+    EXPECT_FALSE( Abc_ObjIsComplement( pRoot ) );
+    EXPECT_EQ( (const void *)Abc_ObjNtk( pRoot ), (const void *)pNtkNew );
+    EXPECT_EQ( (const void *)n3->pCopy, (const void *)pRoot );
+    // level 3 became level 2, with the same number of gates
+    EXPECT_EQ( (int)pRoot->Level, 2 );
+    EXPECT_EQ( Abc_NtkNodeNum( pNtkNew ), 3 );
+
+    // the tree is (a & b) & (c & d)
+    Abc_Obj_t * pLeft  = Abc_ObjFanin0( pRoot );
+    Abc_Obj_t * pRight = Abc_ObjFanin1( pRoot );
+    EXPECT_EQ( (int)pLeft->Level, 1 );
+    EXPECT_EQ( (int)pRight->Level, 1 );
+    EXPECT_EQ( (const void *)Abc_ObjFanin0( pLeft ),  (const void *)a->pCopy );
+    EXPECT_EQ( (const void *)Abc_ObjFanin1( pLeft ),  (const void *)b->pCopy );
+    EXPECT_EQ( (const void *)Abc_ObjFanin0( pRight ), (const void *)c->pCopy );
+    EXPECT_EQ( (const void *)Abc_ObjFanin1( pRight ), (const void *)d->pCopy );
+    EXPECT_EQ( Abc_ObjFaninC0( pRoot ) + Abc_ObjFaninC1( pRoot ), 0 );
+    EXPECT_EQ( Abc_ObjFaninC0( pLeft ) + Abc_ObjFaninC1( pLeft ), 0 );
+    EXPECT_EQ( Abc_ObjFaninC0( pRight ) + Abc_ObjFaninC1( pRight ), 0 );
+
+    // the inputs were copied up front by Abc_NtkStartFrom, which is the base
+    // case of the recursion: for an input the function only returns its copy
+    EXPECT_EQ( (const void *)a->pCopy, (const void *)Abc_NtkPi( pNtkNew, 0 ) );
+    EXPECT_EQ( (const void *)Abc_NodeBalance_rec( pNtkNew, a, vStorage, 1, 0, 0, 1 ),
+               (const void *)a->pCopy );
+
+    // n1 and n2 were crossed by the walk, so they are not rebuilt as such
+    EXPECT_EQ( n1->pCopy, nullptr );
+    EXPECT_EQ( n2->pCopy, nullptr );
+
+    // the remembered result is returned again, and nothing more is built
+    Abc_Obj_t * pAgain = Abc_NodeBalance_rec( pNtkNew, n3, vStorage, 0, 0, 0, 1 );
+    EXPECT_EQ( (const void *)pAgain, (const void *)pRoot );
+    EXPECT_EQ( Abc_NtkNodeNum( pNtkNew ), 3 );
+
+    // the scratch list of depth 0 is released for the next gate
+    EXPECT_EQ( Vec_PtrSize( Vec_VecEntry( vStorage, 0 ) ), 0 );
+
+    Vec_VecFree( vStorage );
+    Abc_NtkDelete( pNtkNew );
+    Abc_NtkDelete( pNtk );
+}
+
+/*!
+  \brief Step 7 of balancing: the sort key, Abc_NodeCompareLevelsDecrease.
+
+  After the inputs of a gate were rebuilt, the core function sorts them
+  (abcBalance.c:269). The order is "latest first": the input with the
+  highest arrival level goes to the front and the earliest to the end.
+  The merge loop then takes the two earliest from the end.
+
+  Inputs of the same level are ordered by object Id, largest first. That
+  makes the order total, so a gate is always rebuilt the same way, and it
+  decides which two inputs of equal level are paired first: the two with
+  the smallest Id.
+
+  The levels are set by hand here. The comparator reads nothing else.
+*/
+TEST(BalTest, CompareLevelsDecreaseSortsLatestFirst) {
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Obj_t * a = Abc_NtkCreatePi( pNtk );   // Id 1
+    Abc_Obj_t * b = Abc_NtkCreatePi( pNtk );   // Id 2
+    Abc_Obj_t * c = Abc_NtkCreatePi( pNtk );   // Id 3
+    Abc_Obj_t * d = Abc_NtkCreatePi( pNtk );   // Id 4
+    Abc_Obj_t * e = Abc_NtkCreatePi( pNtk );   // Id 5
+    a->Level = 0;
+    b->Level = 0;
+    c->Level = 3;
+    d->Level = 1;
+    e->Level = 1;
+
+    // a negative result puts the first argument first
+    EXPECT_EQ( Abc_NodeCompareLevelsDecrease( &c, &a ), -1 );   // level 3 before level 0
+    EXPECT_EQ( Abc_NodeCompareLevelsDecrease( &a, &c ),  1 );
+    EXPECT_EQ( Abc_NodeCompareLevelsDecrease( &a, &b ),  1 );   // same level: b has the larger Id
+    EXPECT_EQ( Abc_NodeCompareLevelsDecrease( &b, &a ), -1 );
+    EXPECT_EQ( Abc_NodeCompareLevelsDecrease( &e, &d ), -1 );
+    EXPECT_EQ( Abc_NodeCompareLevelsDecrease( &a, &a ),  0 );
+    // the inversion bit does not take part
+    Abc_Obj_t * notA = Abc_ObjNot( a );
+    EXPECT_EQ( Abc_NodeCompareLevelsDecrease( &notA, &b ), 1 );
+
+    // the sort of the core function on these five inputs
+    Vec_Ptr_t * vOrder = Vec_PtrAlloc( 8 );
+    Vec_PtrPush( vOrder, a );
+    Vec_PtrPush( vOrder, b );
+    Vec_PtrPush( vOrder, c );
+    Vec_PtrPush( vOrder, d );
+    Vec_PtrPush( vOrder, e );
+    Vec_PtrSort( vOrder, (int (*)(const void *, const void *))Abc_NodeCompareLevelsDecrease );
+    EXPECT_EQ( Vec_PtrSize( vOrder ), 5 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 0 ), (const void *)c );   // level 3
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 1 ), (const void *)e );   // level 1, Id 5
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 2 ), (const void *)d );   // level 1, Id 4
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 3 ), (const void *)b );   // level 0, Id 2
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 4 ), (const void *)a );   // level 0, Id 1
+
+    Vec_PtrFree( vOrder );
+    Abc_NtkDelete( pNtk );
+}
+
+/*!
+  \brief Step 7 of balancing, continued: the ordered insertion,
+  Abc_VecObjPushUniqueOrderByLevel.
+
+  Each round of the merge loop takes the two earliest inputs out of the
+  sorted list, ANDs them, and puts the new gate back (abcBalance.c:279-281).
+  This function does the putting back, so that the list stays "latest first"
+  without a second sort. It appends the gate and moves it left for as long
+  as its level is strictly greater than that of its left neighbour. A gate
+  of the same level stops to the right of the gates already there, so it is
+  the next one to be taken. A gate that is in the list already is not added
+  a second time.
+
+  The levels are set by hand here. The function reads nothing else.
+*/
+TEST(BalTest, PushUniqueOrderByLevelKeepsLatestFirst) {
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Obj_t * a = Abc_NtkCreatePi( pNtk );   // Id 1
+    Abc_Obj_t * b = Abc_NtkCreatePi( pNtk );   // Id 2
+    Abc_Obj_t * c = Abc_NtkCreatePi( pNtk );   // Id 3
+    Abc_Obj_t * d = Abc_NtkCreatePi( pNtk );   // Id 4
+    Abc_Obj_t * e = Abc_NtkCreatePi( pNtk );   // Id 5
+    Abc_Obj_t * f = Abc_NtkCreatePi( pNtk );   // Id 6
+    Abc_Obj_t * g = Abc_NtkCreatePi( pNtk );   // Id 7
+    Abc_Obj_t * h = Abc_NtkCreatePi( pNtk );   // Id 8
+    Abc_Obj_t * i = Abc_NtkCreatePi( pNtk );   // Id 9
+    a->Level = 0;
+    b->Level = 0;
+    c->Level = 3;
+    d->Level = 1;
+    e->Level = 1;
+    f->Level = 2;
+    g->Level = 1;
+    h->Level = 4;
+    i->Level = 0;
+
+    // the sorted order of the previous test
+    Vec_Ptr_t * vOrder = Vec_PtrAlloc( 16 );
+    Vec_PtrPush( vOrder, c );
+    Vec_PtrPush( vOrder, e );
+    Vec_PtrPush( vOrder, d );
+    Vec_PtrPush( vOrder, b );
+    Vec_PtrPush( vOrder, a );
+
+    // level 2 moves left past everything at levels 0 and 1
+    Abc_VecObjPushUniqueOrderByLevel( vOrder, f );
+    EXPECT_EQ( Vec_PtrSize( vOrder ), 6 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 1 ), (const void *)f );
+
+    // level 1 stops behind the gates already at level 1
+    Abc_VecObjPushUniqueOrderByLevel( vOrder, g );
+    EXPECT_EQ( Vec_PtrSize( vOrder ), 7 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 4 ), (const void *)g );
+
+    // a gate that is in the list already is left alone
+    Abc_VecObjPushUniqueOrderByLevel( vOrder, f );
+    EXPECT_EQ( Vec_PtrSize( vOrder ), 7 );
+
+    // the highest level moves to the front, the lowest stays at the end
+    Abc_VecObjPushUniqueOrderByLevel( vOrder, h );
+    Abc_VecObjPushUniqueOrderByLevel( vOrder, i );
+    EXPECT_EQ( Vec_PtrSize( vOrder ), 9 );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 0 ), (const void *)h );
+    EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, 8 ), (const void *)i );
+
+    // the whole list, latest first
+    const void * pExpected[9] = {
+        (const void *)h, (const void *)c, (const void *)f, (const void *)e, (const void *)d,
+        (const void *)g, (const void *)b, (const void *)a, (const void *)i
+    };
+    for ( int k = 0; k < 9; k++ )
+        EXPECT_EQ( (const void *)Vec_PtrEntry( vOrder, k ), pExpected[k] ) << "position " << k;
+
+    Vec_PtrFree( vOrder );
+    Abc_NtkDelete( pNtk );
+}
+
+/*!
+  \brief Step 7 of balancing, continued: the core function re-arranges the
+  inputs by arrival level (Abc_NodeBalance_rec).
+
+  x = p1 & ... & p8 is shared with another gate, so for the gate g4 below
+  it is one input. Balancing x on its own gives it level 3, the best 8
+  inputs can do. When g4 is balanced, its inputs therefore arrive as x at
+  level 3 and a, b, c, d at level 0.
+
+  g4 = d & (c & (b & (a & x))) is stored as a chain that starts with x.
+  The sort puts x at the front and the four early inputs at the end, and
+  the merge loop pairs the early inputs before x is used: (a & b), (c & d),
+  those two together at level 2, and x on top. A gate is ready one level
+  after its latest input, so g4 ends at level 4, one level above x. In the
+  old network it was at level 11.
+
+  The new gates are created in that order, from the earliest pair upwards.
+*/
+TEST(BalTest, BalanceRecPairsEarliestInputsFirst) {
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Aig_t * pMan = (Abc_Aig_t *)pNtk->pManFunc;
+    Abc_Obj_t * p[8], * a, * b, * c, * d, * e, * x, * w, * g1, * g2, * g3, * g4;
+    int i;
+    for ( i = 0; i < 8; i++ )
+        p[i] = Abc_NtkCreatePi( pNtk );         // Ids 1 to 8
+    a = Abc_NtkCreatePi( pNtk );                // Id 9
+    b = Abc_NtkCreatePi( pNtk );                // Id 10
+    c = Abc_NtkCreatePi( pNtk );                // Id 11
+    d = Abc_NtkCreatePi( pNtk );                // Id 12
+    e = Abc_NtkCreatePi( pNtk );                // Id 13
+    x = p[0];
+    for ( i = 1; i < 8; i++ )
+        x = Abc_AigAnd( pMan, x, p[i] );        // a chain of 7 gates: x ends at level 7
+    w  = Abc_AigAnd( pMan, x, e );              // a second user of x, which makes x shared
+    g1 = Abc_AigAnd( pMan, x, a );              // level 8
+    g2 = Abc_AigAnd( pMan, g1, b );             // level 9
+    g3 = Abc_AigAnd( pMan, g2, c );             // level 10
+    g4 = Abc_AigAnd( pMan, g3, d );             // level 11
+    // x has the two users w and g1
+    ASSERT_EQ( Abc_ObjFanoutNum( x ), 2 );
+    EXPECT_EQ( (const void *)Abc_ObjFanout( x, 0 ), (const void *)w );
+    EXPECT_EQ( (const void *)Abc_ObjFanout( x, 1 ), (const void *)g1 );
+    ASSERT_EQ( (int)x->Level, 7 );
+    ASSERT_EQ( (int)g4->Level, 11 );
+
+    Abc_Ntk_t * pNtkNew = Abc_NtkStartFrom( pNtk, ABC_NTK_STRASH, ABC_FUNC_AIG );
+    Vec_Vec_t * vStorage = Vec_VecStart( 10 );
+
+    Abc_Obj_t * pRoot = Abc_NodeBalance_rec( pNtkNew, g4, vStorage, 0, 0, 0, 1 );
+    ASSERT_NE( pRoot, nullptr );
+
+    // x was rebuilt first, on its own: 8 inputs give 7 gates and level 3
+    Abc_Obj_t * pX = Abc_ObjRegular( x->pCopy );
+    ASSERT_NE( pX, nullptr );
+    EXPECT_EQ( (int)pX->Level, 3 );
+    EXPECT_EQ( Abc_NtkNodeNum( pNtkNew ), 11 );     // 7 gates for x, 4 for g4
+
+    // the tree of g4 is x & ((a & b) & (c & d)). The root sits on top of x,
+    // one level later: the earliest this output can be ready
+    EXPECT_EQ( (int)pRoot->Level, 4 );
+    EXPECT_EQ( (const void *)Abc_ObjFanin0( pRoot ), (const void *)pX );
+    Abc_Obj_t * pPair = Abc_ObjFanin1( pRoot );
+    Abc_Obj_t * pAB = Abc_ObjFanin0( pPair );
+    Abc_Obj_t * pCD = Abc_ObjFanin1( pPair );
+    EXPECT_EQ( (int)pPair->Level, 2 );
+    EXPECT_EQ( (int)pAB->Level, 1 );
+    EXPECT_EQ( (int)pCD->Level, 1 );
+    EXPECT_EQ( (const void *)Abc_ObjFanin0( pAB ), (const void *)a->pCopy );
+    EXPECT_EQ( (const void *)Abc_ObjFanin1( pAB ), (const void *)b->pCopy );
+    EXPECT_EQ( (const void *)Abc_ObjFanin0( pCD ), (const void *)c->pCopy );
+    EXPECT_EQ( (const void *)Abc_ObjFanin1( pCD ), (const void *)d->pCopy );
+
+    // the gates of g4 were created from the earliest pair upwards, after those of x
+    EXPECT_LT( pX->Id, pAB->Id );
+    EXPECT_LT( pAB->Id, pCD->Id );
+    EXPECT_LT( pCD->Id, pPair->Id );
+    EXPECT_LT( pPair->Id, pRoot->Id );
+
+    Vec_VecFree( vStorage );
+    Abc_NtkDelete( pNtkNew );
+    Abc_NtkDelete( pNtk );
+}
+
 ABC_NAMESPACE_IMPL_END
