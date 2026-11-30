@@ -60,6 +60,13 @@ static word RefactorTest_Word0( Abc_Obj_t * pObj )
     return ( (word *)pObj->pCopy )[0];
 }
 
+// The truth table of pRoot over the leaves vLeaves, computed with the same
+// six arguments Abc_NodeRefactor passes (abcRefactor.c:172).
+static word * RefactorTest_ConeTruth( Abc_ManRef_t * pManRef, Abc_Obj_t * pRoot, Vec_Ptr_t * vLeaves )
+{
+    return Abc_NodeConeTruth( pManRef->vVars, pManRef->vFuncs, Abc_Truth6WordNum( pManRef->nNodeSizeMax ), pRoot, vLeaves, pManRef->vVisited );
+}
+
 /*!
   \brief Step 1 of refactoring: one node goes through the whole pipeline
   (Abc_NodeRefactor).
@@ -274,6 +281,161 @@ TEST(RefactorTest, ConeTruthSlotsFollowTheWalkPositions) {
     Vec_PtrFree( vLeaves );
     Abc_NtkManRefStop( pManRef );
     Abc_NtkDelete( Cone.pNtk );
+}
+
+/*!
+  \brief Step 3 of refactoring: telling a constant table
+  (Abc_NodeConeIsConst0, Abc_NodeConeIsConst1).
+
+  The first thing Abc_NodeRefactor asks of the truth table is whether the
+  window is constant (abcRefactor.c:178). Each of the two tests walks the
+  64-bit words of the table and stops at the first word that is not all zero
+  (IsConst0) or not all one (IsConst1). How many words belong to the table
+  follows from the number of leaves alone: one word up to 6 leaves, two from 7
+  to 12 (Abc_Truth6WordNum), whatever the array holds beyond that.
+*/
+TEST(RefactorTest, ConeIsConstScansEveryWord) {
+    const word Ones = ~(word)0;            // all 64 bits set
+    word Zero[2]    = { 0, 0 };
+    word AllOnes[2] = { Ones, Ones };
+    word LowZero[2] = { 0, Ones };         // zero in the first word, one in the second
+    word LowOne[2]  = { Ones, 0 };
+    word And        = 0x8888888888888888;  // a & b, the table of steps 1 and 2
+
+    // one word: all zero, all one, neither
+    EXPECT_EQ( Abc_NodeConeIsConst0( Zero, 6 ), 1 );
+    EXPECT_EQ( Abc_NodeConeIsConst1( Zero, 6 ), 0 );
+    EXPECT_EQ( Abc_NodeConeIsConst0( AllOnes, 6 ), 0 );
+    EXPECT_EQ( Abc_NodeConeIsConst1( AllOnes, 6 ), 1 );
+    EXPECT_EQ( Abc_NodeConeIsConst0( &And, 2 ), 0 );
+    EXPECT_EQ( Abc_NodeConeIsConst1( &And, 2 ), 0 );
+
+    // two words (7 leaves): the second word counts, so no table here is constant
+    EXPECT_EQ( Abc_NodeConeIsConst0( LowZero, 7 ), 0 );
+    EXPECT_EQ( Abc_NodeConeIsConst1( LowZero, 7 ), 0 );
+    EXPECT_EQ( Abc_NodeConeIsConst1( LowOne, 7 ), 0 );
+    // one word (6 leaves): the same arrays, and the second word is not looked at
+    EXPECT_EQ( Abc_NodeConeIsConst0( LowZero, 6 ), 1 );
+    EXPECT_EQ( Abc_NodeConeIsConst1( LowOne, 6 ), 1 );
+}
+
+/*!
+  \brief Step 3 of refactoring: a constant window skips the refactoring
+  (Abc_NodeRefactor, abcRefactor.c:177-184).
+
+  Structural hashing simplifies only what one gate shows it: x & x, x & !x and
+  x & 1. A conflict spread over several gates survives. In
+
+      n1 = a & b
+      n2 = !a & c
+      n3 = n1 & n2        = a & b & !a & c  =  0
+
+  no gate is trivial, yet the window of n3 is the constant 0. The truth table
+  makes that visible, because it keeps the values and forgets the structure.
+
+  A constant window needs no replacement at all. So Abc_NodeRefactor returns
+  before any refactoring takes place: no cover, no factored form, no cost
+  count, and no test against nMinSaved ("always accept the case of constant
+  node", abcRefactor.c:177). The gain is the whole MFFC of the node, counted
+  by Abc_NodeMffcSize, and the proposal is a constant graph.
+
+  The constant 1 needs a node that is always one without any gate showing it:
+
+      n1 = a & b
+      n2 = !a & c         n4 = n1 & n2   = 0
+      n3 = !b & c         n5 = n1 & n3   = 0
+      n6 = !n4 & !n5      = 1
+
+  nMinSaved is 10 in both calls, above the gain, to show that the bar does not
+  apply to a constant window.
+*/
+TEST(RefactorTest, NodeRefactorTakesConstantShortcut) {
+    // ---------- constant 0 ----------
+    Abc_Ntk_t * pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    Abc_Aig_t * pMan = (Abc_Aig_t *)pNtk->pManFunc;
+    Abc_Obj_t * a  = Abc_NtkCreatePi( pNtk );   // Id 1
+    Abc_Obj_t * b  = Abc_NtkCreatePi( pNtk );   // Id 2
+    Abc_Obj_t * c  = Abc_NtkCreatePi( pNtk );   // Id 3
+    Abc_Obj_t * n1 = Abc_AigAnd( pMan, a, b );                      // Id 4, level 1
+    Abc_Obj_t * n2 = Abc_AigAnd( pMan, Abc_ObjNot(a), c );          // Id 5, level 1
+    Abc_Obj_t * n3 = Abc_AigAnd( pMan, n1, n2 );                    // Id 6, level 2
+    Abc_ObjAddFanin( Abc_NtkCreatePo( pNtk ), n3 );
+    Abc_ManRef_t * pManRef = Abc_NtkManRefStart( 10, 16, 0, 0 );
+    Vec_Ptr_t * vLeaves = Vec_PtrAlloc( 3 );    // the cut of n3: [a, b, c]
+    Vec_PtrPush( vLeaves, a );
+    Vec_PtrPush( vLeaves, b );
+    Vec_PtrPush( vLeaves, c );
+
+    // the window of n3 is all zero
+    word * pTruth = RefactorTest_ConeTruth( pManRef, n3, vLeaves );
+    EXPECT_EQ( pTruth[0], 0 );
+
+    Dec_Graph_t * pFForm = Abc_NodeRefactor( pManRef, n3, vLeaves, 10, 0, 0, 0, 0 );
+
+    // the proposal is the constant-0 graph: no leaves, no gates
+    ASSERT_NE( pFForm, nullptr );
+    EXPECT_EQ( Dec_GraphIsConst0( pFForm ), 1 );
+    EXPECT_EQ( pFForm->nLeaves, 0 );
+    EXPECT_EQ( pFForm->nSize, 0 );
+    // the gain is the whole MFFC of n3: n1, n2, n3
+    EXPECT_EQ( Abc_NodeMffcSize( n3 ), 3 );
+    EXPECT_EQ( pManRef->nLastGain, 3 );
+    EXPECT_EQ( pManRef->nNodesGained, 3 );
+    EXPECT_EQ( pManRef->nNodesRefactored, 1 );
+    EXPECT_EQ( pManRef->nNodesConsidered, 1 );
+    // nothing was refactored: the cover storage was never used (it holds 2
+    // entries after the call of step 1), and the network is as before
+    EXPECT_EQ( Vec_IntSize( pManRef->vMemory ), 0 );
+    EXPECT_EQ( Abc_NtkNodeNum( pNtk ), 3 );
+    EXPECT_EQ( Abc_ObjFanoutNum( a ), 2 );
+    EXPECT_EQ( Abc_ObjFanoutNum( n1 ), 1 );
+
+    Dec_GraphFree( pFForm );
+    Vec_PtrFree( vLeaves );
+    Abc_NtkManRefStop( pManRef );
+    Abc_NtkDelete( pNtk );
+
+    // ---------- constant 1 ----------
+    pNtk = Abc_NtkAlloc( ABC_NTK_STRASH, ABC_FUNC_AIG, 1 );
+    pMan = (Abc_Aig_t *)pNtk->pManFunc;
+    a  = Abc_NtkCreatePi( pNtk );   // Id 1
+    b  = Abc_NtkCreatePi( pNtk );   // Id 2
+    c  = Abc_NtkCreatePi( pNtk );   // Id 3
+    n1 = Abc_AigAnd( pMan, a, b );                              // Id 4, level 1
+    n2 = Abc_AigAnd( pMan, Abc_ObjNot(a), c );                  // Id 5, level 1
+    Abc_Obj_t * n3b = Abc_AigAnd( pMan, Abc_ObjNot(b), c );     // Id 6, level 1
+    Abc_Obj_t * n4 = Abc_AigAnd( pMan, n1, n2 );                // Id 7, level 2: 0
+    Abc_Obj_t * n5 = Abc_AigAnd( pMan, n1, n3b );               // Id 8, level 2: 0
+    Abc_Obj_t * n6 = Abc_AigAnd( pMan, Abc_ObjNot(n4), Abc_ObjNot(n5) );   // Id 9, level 3: 1
+    Abc_ObjAddFanin( Abc_NtkCreatePo( pNtk ), n6 );
+    pManRef = Abc_NtkManRefStart( 10, 16, 0, 0 );
+    vLeaves = Vec_PtrAlloc( 3 );    // the cut of n6: [a, b, c]
+    Vec_PtrPush( vLeaves, a );
+    Vec_PtrPush( vLeaves, b );
+    Vec_PtrPush( vLeaves, c );
+
+    // the window of n6 is all one
+    pTruth = RefactorTest_ConeTruth( pManRef, n6, vLeaves );
+    EXPECT_EQ( pTruth[0], ~(word)0 );
+
+    pFForm = Abc_NodeRefactor( pManRef, n6, vLeaves, 10, 0, 0, 0, 0 );
+
+    // the proposal is the constant-1 graph; the gain is all six gates
+    ASSERT_NE( pFForm, nullptr );
+    EXPECT_EQ( Dec_GraphIsConst1( pFForm ), 1 );
+    EXPECT_EQ( pFForm->nLeaves, 0 );
+    EXPECT_EQ( pFForm->nSize, 0 );
+    EXPECT_EQ( Abc_NodeMffcSize( n6 ), 6 );
+    EXPECT_EQ( pManRef->nLastGain, 6 );
+    EXPECT_EQ( pManRef->nNodesGained, 6 );
+    EXPECT_EQ( pManRef->nNodesRefactored, 1 );
+    EXPECT_EQ( Vec_IntSize( pManRef->vMemory ), 0 );
+    EXPECT_EQ( Abc_NtkNodeNum( pNtk ), 6 );
+
+    Dec_GraphFree( pFForm );
+    Vec_PtrFree( vLeaves );
+    Abc_NtkManRefStop( pManRef );
+    Abc_NtkDelete( pNtk );
 }
 
 ABC_NAMESPACE_IMPL_END
