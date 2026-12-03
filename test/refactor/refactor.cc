@@ -438,4 +438,103 @@ TEST(RefactorTest, NodeRefactorTakesConstantShortcut) {
     Abc_NtkDelete( pNtk );
 }
 
+/*!
+  \brief Step 4 of refactoring: the truth table becomes a cover
+  (Kit_TruthIsop).
+
+  If the table is not constant, Abc_NodeRefactor asks Kit_TruthToGraph for a
+  factored form (abcRefactor.c:188). The first half of that call is
+  Kit_TruthIsop (kitIsop.c:134): it finds an irredundant sum of products
+  (ISOP) and writes it into the manager's vMemory, one entry per cube. A
+  cube is one int with two bits per variable: the bit pair of variable i
+  holds 2 for a positive literal ("1"), 1 for a negative literal ("0") and
+  0 for a variable the cube does not depend on ("-").
+
+  The recursion (kitIsop.c:224) splits on the topmost variable of the
+  support, solves the two cofactors and assembles their covers, prefixing
+  each subcube with its variable's literal. Variables the cover does not
+  need stay "-".
+
+  The return value says which function the cover represents: 0 the table as
+  handed over, 1 its complement. Kit_TruthToGraph passes it on as the fCompl
+  argument of Kit_SopFactor (kitGraph.c:369), which complements the factored
+  form at the end (kitFactor.c:85-86). With fTryBoth = 1, as
+  abcRefactor.c:188 does, both polarities are solved and the smaller cover
+  wins (fewer cubes, then fewer literals). The input array is restored
+  either way: the two Kit_TruthNot around the complement solve cancel
+  (kitIsop.c:164-175).
+
+  The table must be valid for nVars: the onset has to lie within the 2^nVars
+  rows. A set bit outside makes the support search run past the variables
+  and the library aborts on an assert (kitIsop.c:380, seen while measuring).
+*/
+TEST(RefactorTest, TruthIsopWritesCoverOfGeneralTables) {
+    Vec_Int_t * vCover = Vec_IntAlloc( 1 << 16 );   // as Abc_NtkManRefStart does (abcRefactor.c:260)
+    unsigned Truth;
+    int RetValue;
+
+    // a & b: one cube over both variables, direct polarity
+    Truth = 0x88888888;
+    RetValue = Kit_TruthIsop( &Truth, 2, vCover, 1 );
+    EXPECT_EQ( RetValue, 0 );
+    ASSERT_EQ( Vec_IntSize( vCover ), 1 );
+    EXPECT_EQ( Vec_IntEntry( vCover, 0 ), 0x0a );   // "11": a and b positive
+
+    // a & !b: the negative literal is encoded as 1
+    Truth = 0x22222222;
+    RetValue = Kit_TruthIsop( &Truth, 2, vCover, 1 );
+    EXPECT_EQ( RetValue, 0 );
+    ASSERT_EQ( Vec_IntSize( vCover ), 1 );
+    EXPECT_EQ( Vec_IntEntry( vCover, 0 ), 0x06 );   // "10": a positive, b negative
+
+    // a | b with fTryBoth: the complement has one cube and wins, so the
+    // polarity flag comes back 1 and the cover describes !a & !b
+    Truth = 0xEEEEEEEE;
+    RetValue = Kit_TruthIsop( &Truth, 2, vCover, 1 );
+    EXPECT_EQ( RetValue, 1 );
+    ASSERT_EQ( Vec_IntSize( vCover ), 1 );
+    EXPECT_EQ( Vec_IntEntry( vCover, 0 ), 0x05 );   // "00"
+    // the input array is restored: the two complementations cancel
+    EXPECT_EQ( Truth, 0xEEEEEEEE );
+
+    // a | b without fTryBoth: only the direct polarity is solved, two cubes
+    Truth = 0xEEEEEEEE;
+    RetValue = Kit_TruthIsop( &Truth, 2, vCover, 0 );
+    EXPECT_EQ( RetValue, 0 );
+    ASSERT_EQ( Vec_IntSize( vCover ), 2 );
+    EXPECT_EQ( Vec_IntEntry( vCover, 0 ), 0x08 );   // "-1": b only
+    EXPECT_EQ( Vec_IntEntry( vCover, 1 ), 0x02 );   // "1-": a only
+
+    // a ^ b: both polarities need two cubes, the direct one is kept
+    Truth = 0x66666666;
+    RetValue = Kit_TruthIsop( &Truth, 2, vCover, 1 );
+    EXPECT_EQ( RetValue, 0 );
+    ASSERT_EQ( Vec_IntSize( vCover ), 2 );
+    EXPECT_EQ( Vec_IntEntry( vCover, 0 ), 0x06 );   // "10"
+    EXPECT_EQ( Vec_IntEntry( vCover, 1 ), 0x09 );   // "01"
+    EXPECT_EQ( Truth, 0x66666666 );
+
+    // a table refactor computes: the step-2 walk measured 0x6060606060606060
+    // for the three-leaf window with cut [b, c, a]; its function a(b ^ c)
+    // gives two cubes over a, b, c, direct polarity
+    Truth = 0x60606060;
+    RetValue = Kit_TruthIsop( &Truth, 3, vCover, 1 );
+    EXPECT_EQ( RetValue, 0 );
+    ASSERT_EQ( Vec_IntSize( vCover ), 2 );
+    EXPECT_EQ( Vec_IntEntry( vCover, 0 ), 0x26 );   // "101": a & b & !c
+    EXPECT_EQ( Vec_IntEntry( vCover, 1 ), 0x29 );   // "011": a & !b & c
+    EXPECT_EQ( Truth, 0x60606060 );
+
+    // majority: three cubes whichever polarity is tried
+    Truth = 0xE8E8E8E8;
+    RetValue = Kit_TruthIsop( &Truth, 3, vCover, 1 );
+    EXPECT_EQ( RetValue, 0 );
+    ASSERT_EQ( Vec_IntSize( vCover ), 3 );
+    EXPECT_EQ( Vec_IntEntry( vCover, 0 ), 0x28 );   // "-11"
+    EXPECT_EQ( Vec_IntEntry( vCover, 1 ), 0x22 );   // "1-1"
+    EXPECT_EQ( Vec_IntEntry( vCover, 2 ), 0x0a );   // "11-"
+
+    Vec_IntFree( vCover );
+}
+
 ABC_NAMESPACE_IMPL_END
